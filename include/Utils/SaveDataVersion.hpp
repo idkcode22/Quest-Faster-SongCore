@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string_view>
+
 #include "System/Version.hpp"
 
 namespace SongCore {
@@ -44,6 +46,10 @@ namespace SongCore {
     };
 
     /// @brief parses a version from the filepath that should be pointing to a json file
+    /// @brief reads just the major version out of the start of an info.dat's text, without allocating any managed objects.
+    /// @return 0 if no version was found (same as Version::noVersion)
+    int MajorVersionFromText(std::u16string_view text);
+
     Version VersionFromFilePath(std::filesystem::path const& filePath);
     /// @brief parses a version from the data
     Version VersionFromFileData(std::string const& data);

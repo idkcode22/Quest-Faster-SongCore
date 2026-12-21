@@ -72,6 +72,8 @@ DECLARE_CLASS_CODEGEN_INTERFACES(SongCore::UI, ProgressBar, System::Object, Zenj
 
     bool _updateSongCounter;
     bool _showingMessage;
+    // set while a song is being played, so events that arrive then (like a refresh finishing) don't bring the bar back
+    bool _suppressed;
     bool _beGay;
     float _gayTime;
     BSML::Gradient* _gradient;
@@ -91,3 +93,10 @@ DECLARE_CLASS_CODEGEN_INTERFACES(SongCore::UI, ProgressBar, System::Object, Zenj
     DECLARE_OVERRIDE_METHOD_MATCH(void, Dispose, &::System::IDisposable::Dispose);
     DECLARE_OVERRIDE_METHOD_MATCH(void, Tick, &::Zenject::ITickable::Tick);
 };
+
+namespace SongCore::UI {
+    /// @brief hides the progress bar right away and keeps it hidden until the menu is active again.
+    /// Called when gameplay starts: the menu stops updating (and so can no longer fade the bar out) while a song is playing,
+    /// but the bar is not part of the menu scene, so without this it stays on screen at the bottom for the whole song.
+    void HideProgressBarForGameplay();
+}

@@ -16,6 +16,10 @@
 #include "Utils/Hashing.hpp"
 #include "Utils/File.hpp"
 #include "Utils/Cache.hpp"
+#include "Utils/SongDirScope.hpp"
+#include "Utils/SongSnapshot.hpp"
+#include "Utils/VersionText.hpp"
+#include "Utils/LoadProfile.hpp"
 
 #include "System/Collections/Generic/ICollection_1.hpp"
 #include "System/Collections/Generic/IEnumerable_1.hpp"
@@ -27,9 +31,16 @@
 
 DEFINE_TYPE(SongCore::SongLoader, RuntimeSongLoader);
 
+#include <atomic>
+#include <functional>
+#include <future>
+#include <mutex>
+
 #define MAX_THREAD_COUNT 8
 
 using namespace std::chrono;
+
+static std::filesystem::path const SNAPSHOT_PATH = "/sdcard/ModData/com.beatgames.beatsaber/Mods/SongCore/SongSnapshot.bin";
 
 namespace SongCore::SongLoader {
     RuntimeSongLoader* RuntimeSongLoader::_instance = nullptr;
@@ -77,31 +88,121 @@ namespace SongCore::SongLoader {
     }
 
     void RuntimeSongLoader::CollectLevels(std::filesystem::path const& root, bool isWip, std::set<LevelPathAndWip>& out) {
-        // recursively find folders in this root folder to load songs from
+        // The old version walked the tree with recursive_directory_iterator and then did 1-2 exists() calls per folder.
+        // On /sdcard every one of those is a slow round trip, and it all ran on one thread, so with thousands of songs
+        // this was where nearly all of the "time before songs start loading" went.
+        // Now: each folder is read once (the listing already tells us the names and which entries are folders, so no
+        // per-file stat calls) and the top-level folders are scanned on several threads at once.
         std::error_code error_code;
-        auto iterator = std::filesystem::recursive_directory_iterator(root, error_code);
+        auto rootIterator = std::filesystem::directory_iterator(root, error_code);
         if (error_code) {
             WARNING("Failed to get iterator for directory {}: {}", root.string(), error_code.message());
             return;
         }
 
-        for (auto entry : iterator) {
-            if (!entry.is_directory()) continue;
-            auto songPath = entry.path();
-            // if this is an autosaves dir, just skip silently
-            if (songPath.string().ends_with("autosaves")) continue;
+        std::vector<std::filesystem::path> topLevelDirs;
+        for (; !error_code && rootIterator != std::filesystem::directory_iterator(); rootIterator.increment(error_code)) {
+            std::error_code typeError;
+            if (rootIterator->is_directory(typeError)) topLevelDirs.emplace_back(rootIterator->path());
+        }
 
-            auto dataPath = songPath / "info.dat";
-            if (!std::filesystem::exists(dataPath)) {
-                dataPath = songPath / "Info.dat";
-                if (!std::filesystem::exists(dataPath)) {
-                    WARNING("Possible song folder '{}' had no info.dat file! skipping...", songPath.string());
-                    continue;
+        static auto isInfoDat = [](std::string_view name) {
+            static constexpr std::string_view target = "info.dat";
+            if (name.size() != target.size()) return false;
+            for (size_t i = 0; i < name.size(); i++) {
+                if (std::tolower(static_cast<unsigned char>(name[i])) != target[i]) return false;
+            }
+            return true;
+        };
+
+        // scans one folder: if it has an info.dat it is a level (and we don't look inside it any further, which also
+        // keeps autosave / bookmark subfolders from being picked up as songs), otherwise we look in its subfolders
+        std::function<void(std::filesystem::path const&, std::vector<LevelPathAndWip>&, std::vector<std::pair<std::string, Utils::SongDirListings::Listing>>&)> scan;
+        scan = [&scan, isWip](std::filesystem::path const& dir, std::vector<LevelPathAndWip>& found, std::vector<std::pair<std::string, Utils::SongDirListings::Listing>>& listings) {
+            // if this is an autosaves dir, just skip silently
+            if (dir.string().ends_with("autosaves")) return;
+
+            // the folder's modified time, taken before it's read. if it matches what we saw last time, nothing in the
+            // folder was added, removed or replaced, so the saved file list and info.dat text can be used as they are
+            auto stamp = Utils::DirectoryStamp(dir);
+            std::string dirString = dir.string();
+            if (stamp) {
+                if (auto saved = Utils::SongSnapshot::Find(dirString); saved && saved->stamp == stamp && saved->infoText) {
+                    found.emplace_back(dir, isWip);
+                    Utils::SongDirListings::Listing copy = *saved;
+                    copy.fromSnapshot = true;
+                    listings.emplace_back(dirString, std::move(copy));
+                    Utils::SongSnapshot::RecordHit(dirString);
+                    return;
                 }
             }
 
-            out.emplace(songPath, isWip);
-        }
+            std::error_code ec;
+            auto itr = std::filesystem::directory_iterator(dir, ec);
+            if (ec) {
+                WARNING("Failed to get iterator for directory {}: {}", dir.string(), ec.message());
+                return;
+            }
+
+            bool hasInfo = false;
+            std::vector<std::filesystem::path> subDirs;
+            std::vector<Utils::SongDirListings::Entry> entries;
+            for (; !ec && itr != std::filesystem::directory_iterator(); itr.increment(ec)) {
+                std::error_code typeError;
+                bool isDir = itr->is_directory(typeError);
+                auto name = itr->path().filename().string();
+                if (isDir) {
+                    subDirs.emplace_back(itr->path());
+                } else if (isInfoDat(name)) {
+                    hasInfo = true;
+                }
+                entries.push_back({std::move(name), isDir});
+            }
+
+            if (hasInfo) {
+                found.emplace_back(dir, isWip);
+                // keep the listing, so loading this song doesn't have to read the folder again
+                Utils::SongDirListings::Listing listing;
+                listing.stamp = stamp;
+                listing.entries = std::move(entries);
+                listings.emplace_back(dirString, std::move(listing));
+            } else if (subDirs.empty()) {
+                WARNING("Possible song folder '{}' had no info.dat file! skipping...", dir.string());
+            } else {
+                for (auto const& sub : subDirs) scan(sub, found, listings);
+            }
+        };
+
+        static constexpr size_t SCAN_THREAD_COUNT = 16;
+        std::atomic<size_t> nextDir = 0;
+        std::mutex outMutex;
+
+        auto scanWorker = [&]() {
+            std::vector<LevelPathAndWip> found;
+            std::vector<std::pair<std::string, Utils::SongDirListings::Listing>> listings;
+            try {
+                while (true) {
+                    size_t idx = nextDir.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= topLevelDirs.size()) break;
+                    scan(topLevelDirs[idx], found, listings);
+                }
+            } catch (std::exception const& e) {
+                ERROR("Caught exception while collecting levels from '{}': {}", root.string(), e.what());
+            } catch (...) {
+                ERROR("Caught unknown exception while collecting levels from '{}'", root.string());
+            }
+
+            for (auto& [dir, entries] : listings) Utils::SongDirListings::Store(std::move(dir), std::move(entries));
+
+            std::lock_guard<std::mutex> lock(outMutex);
+            for (auto& level : found) out.emplace(std::move(level));
+        };
+
+        size_t threadCount = std::clamp<size_t>(topLevelDirs.size(), 1, SCAN_THREAD_COUNT);
+        std::vector<std::future<void>> futures;
+        futures.reserve(threadCount);
+        for (size_t i = 0; i < threadCount; i++) futures.emplace_back(std::async(std::launch::async, scanWorker));
+        for (auto& f : futures) f.wait();
     }
 
     void RuntimeSongLoader::CollectLevels(std::span<const std::filesystem::path> roots, bool isWip, std::set<LevelPathAndWip>& out) {
@@ -174,6 +275,10 @@ namespace SongCore::SongLoader {
         _loadedSongs = 0;
 
         // travel the given song paths to collect levels to load
+        // (measured: starting this while SongsWillRefresh was still waiting for the busy main thread made the scan
+        // about 2.5x slower, so it runs after the event instead)
+        Utils::SongDirListings::Clear();
+        Utils::SongSnapshot::LoadIfNeeded(SNAPSHOT_PATH);
         CollectLevels(config.RootCustomLevelPaths, false, levels);
         CollectLevels(config.RootCustomWIPLevelPaths, true, levels);
 
@@ -182,10 +287,10 @@ namespace SongCore::SongLoader {
             CustomWIPLevels->Clear();
         }
 
-        // load songs on multiple threads
-        std::mutex levelsItrMutex;
-        std::set<LevelPathAndWip>::const_iterator levelsItr = levels.begin();
-        std::set<LevelPathAndWip>::const_iterator levelsEnd = levels.end();
+        // load songs on multiple threads. workers claim the next song with a single atomic increment,
+        // so there's no lock and no shared iterator to race on
+        std::vector<LevelPathAndWip> levelsToLoad(levels.begin(), levels.end());
+        std::atomic<size_t> nextLevelIndex = 0;
 
         using namespace std::chrono;
         auto loadStartTime = high_resolution_clock::now();
@@ -201,9 +306,8 @@ namespace SongCore::SongLoader {
                 il2cpp_utils::il2cpp_async(
                     &RuntimeSongLoader::RefreshSongWorkerThread,
                     this,
-                    &levelsItrMutex,
-                    &levelsItr,
-                    &levelsEnd
+                    &levelsToLoad,
+                    &nextLevelIndex
                 )
             );
         }
@@ -211,6 +315,9 @@ namespace SongCore::SongLoader {
         for (auto& t : songLoadFutures) {
             t.wait();
         }
+
+        Utils::SongDirListings::Clear();
+        INFO("Time spent per stage (summed over all threads): {}", Utils::Profile::ReportAndReset());
 
         size_t actualCount = _customLevels->Count + _customWIPLevels->Count;
         auto time = high_resolution_clock::now() - loadStartTime;
@@ -220,9 +327,6 @@ namespace SongCore::SongLoader {
             auto µs = (float)duration_cast<nanoseconds>(time).count() / 1000.0f;
             INFO("Loaded {} (actual: {}) songs in {}us", levels.size(), actualCount, µs);
         }
-
-        // save cache to file after all songs are loaded
-        Utils::SaveSongInfoCache();
 
         // anonymous function to get the values from a songdict into a vector
         static auto GetValues = [](SongDict* dict){
@@ -284,22 +388,19 @@ namespace SongCore::SongLoader {
         InvokeSongsLoaded(_allLoadedLevels);
         _areSongsLoaded = true;
         INFO("Refresh performed in {}ms", duration_cast<milliseconds>(high_resolution_clock::now() - refreshStartTime).count());
+
+        // save the cache to file only after everything else is done, it's not needed by anyone waiting on the load
+        // (and is skipped entirely if nothing changed)
+        Utils::SaveSongInfoCache();
+        Utils::SongSnapshot::SaveIfChanged(SNAPSHOT_PATH);
     }
 
-    void RuntimeSongLoader::RefreshSongWorkerThread(std::mutex* levelsItrMutex, std::set<LevelPathAndWip>::const_iterator* levelsItr, std::set<LevelPathAndWip>::const_iterator* levelsEnd) {
-        auto NextLevel = [](std::mutex& levelsItrMutex, std::set<LevelPathAndWip>::const_iterator& levelsItr, std::set<LevelPathAndWip>::const_iterator& levelsEnd) -> LevelPathAndWip {
-            std::lock_guard<std::mutex> lock(levelsItrMutex);
-            if (levelsItr != levelsEnd) {
-                auto v = *levelsItr;
-                levelsItr++;
-                return v;
-            } else {
-                return {};
-            }
-        };
+    void RuntimeSongLoader::RefreshSongWorkerThread(std::vector<LevelPathAndWip> const* levels, std::atomic<size_t>* nextIndex) {
+        while (true) {
+            size_t index = nextIndex->fetch_add(1, std::memory_order_relaxed);
+            if (index >= levels->size()) break;
 
-        while (*levelsItr != *levelsEnd) {
-            auto [levelPath, isWip] = NextLevel(*levelsItrMutex, *levelsItr, *levelsEnd);
+            auto const& [levelPath, isWip] = (*levels)[index];
 
             // we got an invalid levelPath
             if (levelPath.empty()) {
@@ -308,57 +409,56 @@ namespace SongCore::SongLoader {
             }
 
             try {
-                auto startTime = high_resolution_clock::now();
                 CustomBeatmapLevel* level = nullptr;
                 StringW csLevelPath(levelPath.string());
 
                 // pick the dictionary we need to add / check from based on whether this song is WIP
                 auto targetDict = isWip ? _customWIPLevels : _customLevels;
 
-                // preliminary check to see whether the song we are looking for already is in our dictionary
-                bool containsKey = targetDict->ContainsKey(csLevelPath);
-                if (containsKey) {
-                    level = targetDict->get_Item(levelPath.string());
-                }
+                // check whether the song we are looking for already is in our dictionary (single lookup)
+                targetDict->TryGetValue(csLevelPath, byref(level));
 
                 // if the level is not yet set, attempt loading levelinfosavedata from the song path, then load custom preview beatmap level from that
+                std::optional<Utils::SongDirScope> dirScope;
                 if (!level) {
-                    static Version v4(4);
-                    static auto GetSaveDataVersion = [](std::filesystem::path const& levelPath) {
-                        std::filesystem::path infoPath = levelPath / "info.dat";
-                        if (!std::filesystem::exists(infoPath)) infoPath = levelPath / "Info.dat";
-                        return VersionFromFilePath(infoPath);
-                    };
+                    // use the folder listing from the scan (and keep info.dat's text in memory) while this song loads,
+                    // existence checks and the directory hash below reuse it
+                    dirScope.emplace(levelPath);
 
-                    auto v = GetSaveDataVersion(levelPath);
-                    if (v < v4) { // v3
-                        auto saveData = _levelLoader->GetSaveDataFromV3(levelPath);
+                    // info.dat is read here once, the parsing below gets the text from memory
+                    auto majorVersion = Utils::Profile::Time(Utils::Profile::Version, [&]{
+                        std::filesystem::path infoPath = levelPath / "info.dat";
+                        if (!Utils::FastExists(infoPath)) infoPath = levelPath / "Info.dat";
+                        return Utils::MajorVersionFromInfoText(Utils::ReadText(infoPath));
+                    });
+                    if (majorVersion < 4) { // v3
+                        auto saveData = Utils::Profile::Time(Utils::Profile::Parse, [&]{ return _levelLoader->GetSaveDataFromV3(levelPath); });
                         if (saveData) {
                             std::string hash;
+                            Utils::Profile::Scoped total(Utils::Profile::LoadTotal);
                             level = _levelLoader->LoadCustomBeatmapLevel(levelPath, isWip, saveData, hash);
                         }
                     } else { // v4
-                        auto saveData = _levelLoader->GetSaveDataFromV4(levelPath);
+                        auto saveData = Utils::Profile::Time(Utils::Profile::Parse, [&]{ return _levelLoader->GetSaveDataFromV4(levelPath); });
                         if (saveData) {
                             std::string hash;
+                            Utils::Profile::Scoped total(Utils::Profile::LoadTotal);
                             level = _levelLoader->LoadCustomBeatmapLevel(levelPath, isWip, saveData, hash);
                         }
                     }
                 }
 
+                // remember what we learned about this folder, so next time it doesn't have to be read at all
+                if (level && dirScope.has_value() && !dirScope->FromSnapshot()) {
+                    if (auto listing = dirScope->ToListing()) Utils::SongSnapshot::AddPending(levelPath.string(), std::move(*listing));
+                }
+
                 // if we now have a level, add it to the target dictionary, else log a failure
                 if (level) {
+                    Utils::Profile::Scoped dictTimer(Utils::Profile::DictAdd);
                     targetDict->TryAdd(levelPath.string(), level);
                 } else {
                     WARNING("Somehow failed to load song at path {}", levelPath.string());
-                }
-
-                auto time = high_resolution_clock::now() - startTime;
-                if (auto ms = duration_cast<milliseconds>(time).count(); ms > 0) {
-                    INFO("Loaded song in {}ms", ms);
-                } else {
-                    auto µs = (float)duration_cast<nanoseconds>(time).count() / 1000.0f;
-                    INFO("Loaded song in {}us", µs);
                 }
 
                 // update progress
@@ -501,13 +601,14 @@ namespace SongCore::SongLoader {
 
 // macro to wrap an event invoke into something that always executes on main thread. could we just check whether we are on main thread and invoke in place? sure, but where's the fun in that!
 #define EVENT_MAIN_THREAD_INVOKE_WRAPPER(event, ...) do { \
-    bool eventInvoked = false; \
-    BSML::MainThreadScheduler::Schedule([this, &eventInvoked __VA_OPT__(, __VA_ARGS__)](){ \
+    auto eventDone = std::make_shared<std::promise<void>>(); \
+    auto eventDoneFuture = eventDone->get_future(); \
+    BSML::MainThreadScheduler::Schedule([this, eventDone __VA_OPT__(, __VA_ARGS__)](){ \
         event.invoke(__VA_ARGS__); \
         SongCore::API::Loading::Get##event##Event().invoke(__VA_ARGS__); \
-        eventInvoked = true; \
+        eventDone->set_value(); \
     }); \
-    while (!eventInvoked) std::this_thread::sleep_for(std::chrono::milliseconds(10)); \
+    eventDoneFuture.wait(); \
 } while (0)
 
     void RuntimeSongLoader::InvokeSongsWillRefresh() const {

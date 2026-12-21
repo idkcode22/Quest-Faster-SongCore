@@ -3,7 +3,7 @@
   "_QPVersion": "0.1.1",
   "name": "SongCore",
   "id": "songcore",
-  "author": "Raine & RedBrumbler",
+  "author": "Raine & RedBrumbler (Optimized by Claude Sonnet 5.5, merged by Buffy)",
   "version": "${version}",
   "packageId": "com.beatgames.beatsaber",
   "packageVersion": "1.40.8_7379",
