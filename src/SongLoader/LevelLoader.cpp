@@ -12,6 +12,8 @@
 #include "Utils/OggVorbis.hpp"
 #include "Utils/WavRiff.hpp"
 #include "Utils/Cache.hpp"
+#include "Utils/SongDirScope.hpp"
+#include "Utils/LoadProfile.hpp"
 
 #include "bsml/shared/Helpers/utilities.hpp"
 #include "GlobalNamespace/BeatmapDifficultySerializedMethods.hpp"
@@ -61,9 +63,9 @@ namespace SongCore::SongLoader {
         }
 
         auto infoPath = path / "info.dat";
-        if (!std::filesystem::exists(infoPath)) {
+        if (!Utils::FastExists(infoPath)) {
             infoPath = path / "Info.dat";
-            if (!std::filesystem::exists(infoPath)) {
+            if (!Utils::FastExists(infoPath)) {
                 ERROR("no info.dat found for song @ '{}', returning null!", path.string());
                 return nullptr;
             }
@@ -100,9 +102,9 @@ namespace SongCore::SongLoader {
         }
 
         auto infoPath = path / "info.dat";
-        if (!std::filesystem::exists(infoPath)) {
+        if (!Utils::FastExists(infoPath)) {
             infoPath = path / "Info.dat";
-            if (!std::filesystem::exists(infoPath)) {
+            if (!Utils::FastExists(infoPath)) {
                 ERROR("no info.dat found for song @ '{}', returning null!", path.string());
                 return nullptr;
             }
@@ -152,7 +154,7 @@ namespace SongCore::SongLoader {
             #endif
         }
 
-        if (!BasicVerifyMap(levelPath, saveData)) {
+        if (!Utils::Profile::Time(Utils::Profile::Verify, [&]{ return BasicVerifyMap(levelPath, saveData); })) {
             #ifdef THROW_ON_MISSING_DATA
             throw std::runtime_error(fmt::format("Map {} was missing files!", levelPath.string()));
             #else
@@ -161,7 +163,7 @@ namespace SongCore::SongLoader {
             #endif
         }
 
-        auto hashOpt = Utils::GetCustomLevelHash(levelPath, saveData);
+        auto hashOpt = Utils::Profile::Time(Utils::Profile::Hash, [&]{ return Utils::GetCustomLevelHash(levelPath, saveData); });
         hashOut = *hashOpt;
 
         std::string levelId = fmt::format("{}{}{}", RuntimeSongLoader::CUSTOM_LEVEL_PREFIX_ID, hashOut, wip ? " WIP" : "");
@@ -190,7 +192,7 @@ namespace SongCore::SongLoader {
         auto colorSchemes = GetColorSchemes(saveData->colorSchemes);
         if (!saveData->difficultyBeatmapSets) saveData->_difficultyBeatmapSets = ArrayW<GlobalNamespace::StandardLevelInfoSaveData::DifficultyBeatmapSet*>::Empty();
 
-        float songDuration = GetLengthForLevel(levelPath, saveData);
+        float songDuration = Utils::Profile::Time(Utils::Profile::Length, [&]{ return GetLengthForLevel(levelPath, saveData); });
 
         std::vector<GlobalNamespace::EnvironmentName> environmentNameList;
         if (environmentInfos.size() == 0) {
@@ -211,8 +213,8 @@ namespace SongCore::SongLoader {
         auto allMappers = ArrayW<StringW>({ levelAuthorName });
         auto allLighters = ArrayW<StringW>::Empty();
 
-        auto previewMediaData = GetPreviewMediaData(levelPath, saveData->coverImageFilename, saveData->songFilename);
-        auto [beatmapLevelData, beatmapBasicData] = GetBeatmapLevelAndBasicData(levelPath, levelId, environmentNameList, colorSchemes, saveData);
+        auto previewMediaData = Utils::Profile::Time(Utils::Profile::Preview, [&]{ return GetPreviewMediaData(levelPath, saveData->coverImageFilename, saveData->songFilename); });
+        auto [beatmapLevelData, beatmapBasicData] = Utils::Profile::Time(Utils::Profile::BuildData, [&]{ return GetBeatmapLevelAndBasicData(levelPath, levelId, environmentNameList, colorSchemes, saveData); });
         
         if(beatmapBasicData->Count == 0) {
             return nullptr;
@@ -255,7 +257,7 @@ namespace SongCore::SongLoader {
             #endif
         }
 
-        if (!BasicVerifyMap(levelPath, saveData)) {
+        if (!Utils::Profile::Time(Utils::Profile::Verify, [&]{ return BasicVerifyMap(levelPath, saveData); })) {
             WARNING("Map {} was missing files!", levelPath.string());
             #ifdef THROW_ON_MISSING_DATA
             throw std::runtime_error(fmt::format("Map {} was missing files!", levelPath.string()));
@@ -264,7 +266,7 @@ namespace SongCore::SongLoader {
             #endif
         }
 
-        auto hashOpt = Utils::GetCustomLevelHash(levelPath, saveData);
+        auto hashOpt = Utils::Profile::Time(Utils::Profile::Hash, [&]{ return Utils::GetCustomLevelHash(levelPath, saveData); });
         hashOut = *hashOpt;
 
         std::string levelId = fmt::format("{}{}{}", RuntimeSongLoader::CUSTOM_LEVEL_PREFIX_ID, hashOut, wip ? " WIP" : "");
@@ -279,10 +281,10 @@ namespace SongCore::SongLoader {
         auto previewStartTime = saveData->audio.previewStartTime;
         auto previewDuration = saveData->audio.previewDuration;
 
-        float songDuration = GetLengthForLevel(levelPath, saveData);
+        float songDuration = Utils::Profile::Time(Utils::Profile::Length, [&]{ return GetLengthForLevel(levelPath, saveData); });
 
-        auto previewMediaData = GetPreviewMediaData(levelPath, saveData->coverImageFilename, saveData->audio.songFilename);
-        auto [beatmapLevelData, beatmapBasicData] = GetBeatmapLevelAndBasicData(levelPath, levelId, saveData);
+        auto previewMediaData = Utils::Profile::Time(Utils::Profile::Preview, [&]{ return GetPreviewMediaData(levelPath, saveData->coverImageFilename, saveData->audio.songFilename); });
+        auto [beatmapLevelData, beatmapBasicData] = Utils::Profile::Time(Utils::Profile::BuildData, [&]{ return GetBeatmapLevelAndBasicData(levelPath, levelId, saveData); });
 
         if(beatmapBasicData->Count == 0) {
             return nullptr;
@@ -361,7 +363,7 @@ namespace SongCore::SongLoader {
                 }
 
                 auto beatmapPath = levelPath / std::string(difficultyBeatmap->beatmapFilename);
-                if (!std::filesystem::exists(beatmapPath)) {
+                if (!Utils::FastExists(beatmapPath)) {
                     #ifdef THROW_ON_MISSING_DATA
                         throw std::runtime_error(fmt::format("Diff file '{}' does not exist", beatmapPath.string()));
                     #else
@@ -434,14 +436,14 @@ namespace SongCore::SongLoader {
         auto basicDataDict = LevelLoader::BeatmapBasicDataDict::New_ctor();
 
         std::vector<GlobalNamespace::EnvironmentName> environmentNames;
-        INFO("Environments {}", fmt::join(saveData->environmentNames, ";"));
+        SONG_TRACE("Environments {}", fmt::join(saveData->environmentNames, ";"));
 
         for (StringW name : saveData->environmentNames) {
+            auto environmentInfo = GetEnvironmentInfo(name, false);
             environmentNames.emplace_back(
-                GetEnvironmentInfo(name, false)->serializedName
+                environmentInfo->serializedName
             );
-            INFO("Environment {}",
-                 GetEnvironmentInfo(name, false)->serializedName);
+            SONG_TRACE("Environment {}", environmentInfo->serializedName);
         }
 
         auto colorSchemes = ListW<GlobalNamespace::ColorScheme*>::New();
@@ -488,7 +490,7 @@ namespace SongCore::SongLoader {
                     obstaclesColor
                 );
 
-                INFO("ColorScheme ptr: {}", fmt::ptr(scheme));
+                SONG_TRACE("ColorScheme ptr: {}", fmt::ptr(scheme));
 
                 colorSchemes->Add(scheme);
             }
@@ -521,7 +523,7 @@ namespace SongCore::SongLoader {
             }
 
             auto beatmapPath = levelPath / std::string(diffBeatmap->beatmapDataFilename);
-            if (!std::filesystem::exists(beatmapPath)) {
+            if (!Utils::FastExists(beatmapPath)) {
                 WARNING("Diff file '{}' does not exist, skipping...", beatmapPath.string());
                 #ifdef THROW_ON_MISSING_DATA
                     throw std::runtime_error(fmt::format("Diff file '{}' does not exist", beatmapPath.string()));
@@ -531,7 +533,7 @@ namespace SongCore::SongLoader {
             }
 
             auto lightingPath = levelPath / std::string(diffBeatmap->lightshowDataFilename);
-            if (!std::filesystem::exists(lightingPath)) {
+            if (!Utils::FastExists(lightingPath)) {
                 WARNING("Diff Lighting file '{}' does not exist, skipping...", lightingPath.string());
                 #ifdef THROW_ON_MISSING_DATA
                     throw std::runtime_error(fmt::format("Diff Lighting file '{}' does not exist", lightingPath.string()));
@@ -574,7 +576,7 @@ namespace SongCore::SongLoader {
             auto environmentName = environmentNames[diffBeatmap->environmentNameIdx];
 			auto colorScheme = ((diffBeatmap->beatmapColorSchemeIdx >= 0 && diffBeatmap->beatmapColorSchemeIdx < colorSchemes.size()) ? colorSchemes[diffBeatmap->beatmapColorSchemeIdx] : nullptr);
 
-            INFO("Creating basic data with env name {} and color scheme {}", environmentName._environmentName, colorScheme ? colorScheme->colorSchemeId : "null");
+            SONG_TRACE("Creating basic data with env name {} and color scheme {}", environmentName._environmentName, colorScheme ? colorScheme->colorSchemeId : "null");
 
             basicDataDict->Add(
                     dictKey,
@@ -674,7 +676,7 @@ namespace SongCore::SongLoader {
         } else {
             // try to get the info from the ogg file
             std::string songFilePath = levelPath / static_cast<std::string>(saveData->songFilename);
-            if (std::filesystem::exists(songFilePath)) {
+            if (Utils::FastExists(songFilePath)) {
                 float songDuration = Utils::GetLengthFromOggVorbis(songFilePath);
                 if (songDuration >= 0 && !std::isnan(songDuration)) { // found duration was valid
                     // update cache with new duration
@@ -710,7 +712,7 @@ namespace SongCore::SongLoader {
         } else {
             // try to get the info from the ogg file
             std::string songFilePath = levelPath / static_cast<std::string>(saveData->audio.songFilename);
-            if (std::filesystem::exists(songFilePath)) {
+            if (Utils::FastExists(songFilePath)) {
                 float songDuration = Utils::GetLengthFromOggVorbis(songFilePath);
                 if (songDuration >= 0 && !std::isnan(songDuration)) { // found duration was valid
                     // update cache with new duration
@@ -745,7 +747,7 @@ namespace SongCore::SongLoader {
                     auto beatmaps = set->difficultyBeatmaps;
                     for (auto itr = beatmaps.rbegin(); itr != beatmaps.rend(); itr ++) {
                         std::string fileName((*itr)->beatmapFilename);
-                        if (!fileName.empty() && std::filesystem::exists(levelPath / fileName)) {
+                        if (!fileName.empty() && Utils::FastExists(levelPath / fileName)) {
                             return *itr;
                         }
                     }
@@ -802,7 +804,7 @@ namespace SongCore::SongLoader {
             static auto GetFirstAvailableDiffFile = [](std::filesystem::path const& levelPath, CustomJSONData::CustomBeatmapLevelSaveDataV4* saveData) -> BeatmapLevelSaveDataVersion4::BeatmapLevelSaveData::DifficultyBeatmap* {
                 for (auto beatmap : saveData->difficultyBeatmaps) {
                     std::string fileName(beatmap->beatmapDataFilename);
-                    if (!fileName.empty() && std::filesystem::exists(levelPath / fileName)) {
+                    if (!fileName.empty() && Utils::FastExists(levelPath / fileName)) {
                         return beatmap;
                     }
                 }
@@ -865,13 +867,13 @@ namespace SongCore::SongLoader {
         std::string songFile(saveData->songFilename);
         std::string coverFile(saveData->coverImageFilename);
 
-        if (!std::filesystem::exists(levelPath / songFile)) return false;
-        if (!std::filesystem::exists(levelPath / coverFile)) return false;
+        if (!Utils::FastExists(levelPath / songFile)) return false;
+        if (!Utils::FastExists(levelPath / coverFile)) return false;
 
         for (auto set : saveData->difficultyBeatmapSets) {
             for (auto diff : set->difficultyBeatmaps) {
                 std::string diffFile(diff->beatmapFilename);
-                if (!std::filesystem::exists(levelPath / diffFile)) return false;
+                if (!Utils::FastExists(levelPath / diffFile)) return false;
             }
         }
 
@@ -884,16 +886,16 @@ namespace SongCore::SongLoader {
         std::string coverFile(saveData->coverImageFilename);
         std::string audioFile(saveData->audio.audioDataFilename);
 
-        if (!std::filesystem::exists(levelPath / songFile)) return false;
-        if (!std::filesystem::exists(levelPath / coverFile)) return false;
+        if (!Utils::FastExists(levelPath / songFile)) return false;
+        if (!Utils::FastExists(levelPath / coverFile)) return false;
 
-        if (!std::filesystem::exists(levelPath / audioFile)) return false;
+        if (!Utils::FastExists(levelPath / audioFile)) return false;
 
         for (auto diff : saveData->difficultyBeatmaps) {
             std::string diffFile(diff->beatmapDataFilename);
             std::string lightFile(diff->lightshowDataFilename);
-            if (!std::filesystem::exists(levelPath / diffFile)) return false;
-            if (!std::filesystem::exists(levelPath / lightFile)) return false;
+            if (!Utils::FastExists(levelPath / diffFile)) return false;
+            if (!Utils::FastExists(levelPath / lightFile)) return false;
         }
 
         // no files were found to be missing, return success

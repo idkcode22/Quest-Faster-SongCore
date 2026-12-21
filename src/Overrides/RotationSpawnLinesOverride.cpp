@@ -4,6 +4,7 @@
 #include "CustomJSONData.hpp"
 #include "SongLoader/CustomBeatmapLevel.hpp"
 #include "GlobalNamespace/GameplayCoreSceneSetupData.hpp"
+#include "UI/ProgressBar.hpp"
 
 DEFINE_TYPE(SongCore::Overrides, RotationSpawnLinesOverride);
 
@@ -13,6 +14,9 @@ extern bool NoteSpawnLinesOverrideShowLines;
 namespace SongCore::Overrides {
 
     void RotationSpawnLinesOverride::ctor(Zenject::DiContainer* container) {
+        // a song is starting (single player or multiplayer): make sure the loading bar isn't left on screen during it
+        SongCore::UI::HideProgressBarForGameplay();
+
         NoteSpawnLinesOverrideLevelIsCustom = false;
         NoteSpawnLinesOverrideShowLines = true;
 

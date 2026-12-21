@@ -1,8 +1,10 @@
 #include "Utils/Hashing.hpp"
 #include "CustomJSONData.hpp"
 #include "Utils/Cache.hpp"
+#include "Utils/SongDirScope.hpp"
 #include "logging.hpp"
 #include <filesystem>
+#include <sys/stat.h>
 
 #include "libcryptopp/shared/sha.h"
 #include "libcryptopp/shared/hex.h"
@@ -21,14 +23,14 @@ namespace SongCore::Utils {
         if(!cacheData.has_value()) return std::nullopt;
 
         if (cacheData->sha1.has_value()) {
-            DEBUG("GetCustomLevelHash Stop Result {} from cache", *cacheData->sha1);
+            SONG_TRACE("GetCustomLevelHash Stop Result {} from cache", *cacheData->sha1);
             return *cacheData->sha1;
         }
 
         auto infoPath = levelPath / "info.dat";
-        if(!std::filesystem::exists(infoPath)) {
+        if(!FastExists(infoPath)) {
             infoPath = levelPath / "Info.dat";
-            if(!std::filesystem::exists(infoPath)) return std::nullopt;
+            if(!FastExists(infoPath)) return std::nullopt;
         }
 
         SHA1 hashType;
@@ -45,7 +47,7 @@ namespace SongCore::Utils {
             if (!difficultyBeatmaps) continue;
             for(auto difficultyBeatmap : difficultyBeatmaps) {
                 auto diffPath = levelPath / static_cast<std::string>(difficultyBeatmap->beatmapFilename);
-                if(!std::filesystem::exists(diffPath)) {
+                if(!FastExists(diffPath)) {
                     ERROR("GetCustomLevelHash File {} did not exist", diffPath.string());
                     continue;
                 }
@@ -65,7 +67,7 @@ namespace SongCore::Utils {
         SetCachedInfo(levelPath, *cacheData);
 
         std::chrono::milliseconds duration = duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start);
-        DEBUG("GetCustomLevelHash Stop Result {} Time {}", hashHex, duration.count());
+        SONG_TRACE("GetCustomLevelHash Stop Result {} Time {}", hashHex, duration.count());
         return hashHex;
     }
 
@@ -78,18 +80,18 @@ namespace SongCore::Utils {
         if(!cacheData.has_value()) return std::nullopt;
 
         if (cacheData->sha1.has_value()) {
-            DEBUG("GetCustomLevelHash Stop Result {} from cache", *cacheData->sha1);
+            SONG_TRACE("GetCustomLevelHash Stop Result {} from cache", *cacheData->sha1);
             return *cacheData->sha1;
         }
 
         auto infoPath = levelPath / "info.dat";
-        if(!std::filesystem::exists(infoPath)) {
+        if(!FastExists(infoPath)) {
             infoPath = levelPath / "Info.dat";
-            if(!std::filesystem::exists(infoPath)) return std::nullopt;
+            if(!FastExists(infoPath)) return std::nullopt;
         }
 
         auto audioPath = levelPath / static_cast<std::string>(saveData->audio.audioDataFilename);
-        if(!std::filesystem::exists(audioPath)) {
+        if(!FastExists(audioPath)) {
             return std::nullopt;
         }
 
@@ -111,7 +113,7 @@ namespace SongCore::Utils {
             if (!val) continue;
             
             auto diffPath = levelPath / static_cast<std::string>(val->beatmapDataFilename);
-            if(!std::filesystem::exists(diffPath)) {
+            if(!FastExists(diffPath)) {
                 ERROR("GetCustomLevelHash File {} did not exist", diffPath.string());
                 continue;
             }
@@ -121,7 +123,7 @@ namespace SongCore::Utils {
             fs.Detach();
 
             auto lightPath = levelPath / static_cast<std::string>(val->lightshowDataFilename);
-            if(!std::filesystem::exists(lightPath)) {
+            if(!FastExists(lightPath)) {
                 ERROR("GetCustomLevelHash Lighting File {} did not exist", diffPath.string());
                 continue;
             }
@@ -140,32 +142,46 @@ namespace SongCore::Utils {
         SetCachedInfo(levelPath, *cacheData);
 
         std::chrono::milliseconds duration = duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start);
-        DEBUG("GetCustomLevelHash Stop Result {} Time {}", hashHex, duration.count());
+        SONG_TRACE("GetCustomLevelHash Stop Result {} Time {}", hashHex, duration.count());
         return hashHex;
     }
 
-    std::optional<int> GetDirectoryHash(std::filesystem::path const& directoryPath) {
-        if (!std::filesystem::is_directory(directoryPath)) return std::nullopt;
+    // one stat() per file (instead of separate file_size + last_write_time calls, which each stat again)
+    static void HashFile(std::filesystem::path const& file, int& hash, bool& hasFile) {
+        struct stat st;
+        if (::stat(file.c_str(), &st) != 0) return;
+        if (S_ISDIR(st.st_mode)) return;
 
+        hasFile = true;
+        hash ^= static_cast<int>(static_cast<uintmax_t>(st.st_size) ^ static_cast<uintmax_t>(static_cast<int64_t>(st.st_mtime)));
+    }
+
+    std::optional<int> GetDirectoryHash(std::filesystem::path const& directoryPath) {
+        // fast: the folder's modified time. if this song is being loaded with a stamp already taken by the folder scan, reuse it
+        auto scope = SongDirScope::Current();
+        if (scope && scope->Covers(directoryPath) && scope->Stamp()) return scope->Stamp();
+        return DirectoryStamp(directoryPath);
+    }
+
+    std::optional<int> GetLegacyDirectoryHash(std::filesystem::path const& directoryPath) {
+        // the old way of hashing a folder (sizes and times of every file in it). only used to recognise cache entries
+        // written by older versions, so they don't all have to be recalculated once
         int hash = 0;
         bool hasFile = false;
-        std::error_code error_code;
-        auto dir_iter = std::filesystem::directory_iterator(directoryPath, error_code);
 
-        if (error_code) {
-            WARNING("Failed to get directory iterator for directory {}: {}", directoryPath.string(), error_code.message());
-            return std::nullopt;
+        auto scope = SongDirScope::Current();
+        if (scope && scope->Covers(directoryPath)) {
+            for (auto const& file : scope->Files()) HashFile(file, hash, hasFile);
+        } else {
+            std::error_code error_code;
+            if (!std::filesystem::is_directory(directoryPath, error_code)) return std::nullopt;
+
+            auto dir_iter = std::filesystem::directory_iterator(directoryPath, error_code);
+            if (error_code) return std::nullopt;
+
+            for (auto const& entry : dir_iter) HashFile(entry.path(), hash, hasFile);
         }
 
-        for (auto const& entry : dir_iter) {
-            if(!entry.is_directory()) {
-                hasFile = true;
-                hash ^= entry.file_size() ^ std::chrono::duration_cast<std::chrono::seconds>(std::filesystem::last_write_time(entry).time_since_epoch()).count();
-            }
-        }
-
-        if(!hasFile)
-            return std::nullopt;
-        return hash;
+        return hasFile ? std::optional<int>(hash) : std::nullopt;
     }
 }

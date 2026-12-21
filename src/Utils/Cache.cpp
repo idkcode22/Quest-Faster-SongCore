@@ -7,6 +7,9 @@
 #include <string>
 #include <unordered_map>
 #include <fstream>
+#include <atomic>
+#include <mutex>
+#include <shared_mutex>
 
 #include "paper2_scotland2/shared/utfcpp/source/utf8.h"
 
@@ -46,6 +49,9 @@ namespace SongCore::Utils {
     }
 
     static std::shared_mutex _cacheMutex;
+    // serializes writes of the cache file, and tracks whether anything changed since the last save
+    static std::mutex _saveMutex;
+    static std::atomic<bool> _cacheDirty = false;
     static std::unordered_map<std::string, CachedSongData> _cachedSongData;
     static std::filesystem::path _cachePath = "/sdcard/ModData/com.beatgames.beatsaber/Mods/SongCore/CachedSongData.json";
 
@@ -61,7 +67,21 @@ namespace SongCore::Utils {
         auto itr = _cachedSongData.find(levelPath);
         // if found and dir hash matches, we found a correct value
         if (itr != _cachedSongData.end() && itr->second.directoryHash == directoryHash) return itr->second;
+
+        // the entry may have been written by an older version, which stored a hash of every file in the folder.
+        // if that still matches, the folder hasn't changed, so keep the entry (sha1, duration) and move it to the new kind of hash
+        std::optional<CachedSongData> oldEntry;
+        if (itr != _cachedSongData.end()) oldEntry = itr->second;
         lock.unlock();
+
+        if (oldEntry.has_value()) {
+            auto legacyHash = Utils::GetLegacyDirectoryHash(levelPath);
+            if (legacyHash.has_value() && *legacyHash == oldEntry->directoryHash) {
+                oldEntry->directoryHash = directoryHash;
+                SetCachedInfo(levelPath, *oldEntry);
+                return oldEntry;
+            }
+        }
 
         // make a new entry and set it in the map, and then return that
         CachedSongData newCacheEntry;
@@ -73,6 +93,7 @@ namespace SongCore::Utils {
     void SetCachedInfo(std::filesystem::path const& levelPath, CachedSongData const& newInfo) {
         std::unique_lock<std::shared_mutex> lock(_cacheMutex);
         _cachedSongData[levelPath] = newInfo;
+        _cacheDirty = true;
     }
 
     void RemoveCachedInfo(std::filesystem::path const& levelPath) {
@@ -82,15 +103,21 @@ namespace SongCore::Utils {
         shared_lock.unlock();
 
         std::unique_lock<std::shared_mutex> unique_lock(_cacheMutex);
-        _cachedSongData.erase(itr);
+        _cachedSongData.erase(levelPath);
+        _cacheDirty = true;
     }
 
     void ClearSongInfoCache() {
         std::unique_lock<std::shared_mutex> lock(_cacheMutex);
         _cachedSongData.clear();
+        _cacheDirty = true;
     }
 
     void SaveSongInfoCache() {
+        std::lock_guard<std::mutex> saveLock(_saveMutex);
+        // nothing changed since the last save / load, so the file on disk is already correct
+        if (!_cacheDirty.exchange(false) && std::filesystem::exists(_cachePath)) return;
+
         rapidjson::Document doc;
         doc.SetObject();
         auto& allocator = doc.GetAllocator();
@@ -127,13 +154,16 @@ namespace SongCore::Utils {
 
         std::unique_lock<std::shared_mutex> lock(_cacheMutex);
         _cachedSongData.clear();
+        _cachedSongData.reserve(doc.MemberCount());
         for (auto itr = doc.MemberBegin(); itr != memberEnd; itr++) {
+            // no exists() check per entry here: it's a syscall per song on the main thread during startup.
+            // entries for levels that no longer exist are simply never looked up, and get pruned when the cache is saved
             std::filesystem::path levelPath = itr->name.Get<std::string>();
-            // skip levels that no longer exist
-            if (!std::filesystem::exists(levelPath)) continue;
             if (!_cachedSongData[levelPath].Deserialize(itr->value)) foundEverything = false;
         }
         lock.unlock();
+        // if something was missing, mark dirty so the caller's follow-up save rewrites the file
+        _cacheDirty = !foundEverything;
 
         return foundEverything;
     }

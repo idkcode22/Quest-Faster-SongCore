@@ -13,6 +13,15 @@
 DEFINE_TYPE(SongCore::UI, ProgressBar);
 
 namespace SongCore::UI {
+    // the progress bar currently alive (there is one per menu), so gameplay can hide it
+    static ProgressBar* _activeProgressBar = nullptr;
+
+    void HideProgressBarForGameplay() {
+        if (!_activeProgressBar) return;
+        _activeProgressBar->_suppressed = true;
+        _activeProgressBar->DisableImmediately();
+    }
+
     /// @brief method to get a random gradient to use
     BSML::Gradient* GetGradient(bool alwaysUseFlags = false) {
         auto rawTime = time(nullptr);
@@ -69,9 +78,12 @@ namespace SongCore::UI {
         _bgColor = UnityEngine::Color(0, 0, 0, 0.2f);
 
         _gradient = GetGradient();
+        _suppressed = false;
     }
 
     void ProgressBar::Initialize() {
+        _activeProgressBar = this;
+
         _playButtonAction = BSML::MakeSystemAction<UnityW<GlobalNamespace::StandardLevelDetailViewController>>(
             std::function<void(UnityW<GlobalNamespace::StandardLevelDetailViewController>)>(
                 [this](UnityW<GlobalNamespace::StandardLevelDetailViewController>){
@@ -155,6 +167,7 @@ namespace SongCore::UI {
     }
 
     void ProgressBar::ShowMessage(std::string message) {
+        if (_suppressed) return;
         _headerText->text = message;
         _canvas->enabled = true;
         _showingMessage = true;
@@ -162,6 +175,7 @@ namespace SongCore::UI {
     }
 
     void ProgressBar::ShowMessage(std::string message, float time) {
+        if (_suppressed) return;
         _headerText->text = message;
         _canvas->enabled = true;
         _showingMessage = true;
@@ -178,6 +192,7 @@ namespace SongCore::UI {
     }
 
     void ProgressBar::RuntimeSongLoaderOnSongRefresh() {
+        if (_suppressed) return;
         _showingMessage = true;
         _updateSongCounter = true;
         _canvas->enabled = true;
@@ -186,6 +201,7 @@ namespace SongCore::UI {
     }
 
     void ProgressBar::RuntimeSongLoaderOnSongLoaded(std::span<SongLoader::CustomBeatmapLevel* const> customLevels) {
+        if (_suppressed) return;
         _showingMessage = true;
         _updateSongCounter = false;
         _headerText->text = fmt::format("Loaded Songs! <size=60%><mspace=0.35em>[{:04d} total]</mspace></size>", customLevels.size());
@@ -195,6 +211,9 @@ namespace SongCore::UI {
     }
 
     void ProgressBar::Tick() {
+        // we only get ticks while the menu is active, so a song is no longer being played
+        _suppressed = false;
+
         if (!_canvas || !_canvas->enabled) return;
 
         float deltaTime = UnityEngine::Time::get_deltaTime();
@@ -230,6 +249,7 @@ namespace SongCore::UI {
     }
 
     void ProgressBar::Dispose() {
+        if (_activeProgressBar == this) _activeProgressBar = nullptr;
         if (_canvas && _canvas->m_CachedPtr.m_value) {
             UnityEngine::Object::Destroy(_canvas->gameObject);
         }
